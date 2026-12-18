@@ -198,9 +198,14 @@ def mongo_template_pipeline():
         log.info(f"Loading {len(df)} rows into Snowflake table: {SNOWFLAKE_TABLE}")
         # conn = get_snowflake_connection() # TODO: Uncomment
         try:
-            # TODO: Use conn.cursor() or write_pandas() to load the DataFrame.
-            # A MERGE statement is recommended to prevent duplicates if the DAG is re-run
-            # before the date is logged.
+            # TODO: load the WHOLE DataFrame in one step -- never loop over rows.
+            #   Add merge_dataframe to the `from utils import ...` line at the top, then:
+            #   merge_dataframe(conn, df, SNOWFLAKE_TABLE, keys=[...])  # one MERGE, safe to re-run
+            # (or write_pandas(conn, df, SNOWFLAKE_TABLE, quote_identifiers=False) if you only append).
+            # WARNING: a row-by-row loop of INSERT/MERGE statements keeps the class warehouse
+            # running and can burn a large part of the class's monthly credits in a day. The class
+            # account checks every 3 hours and removes the RSA key of a student whose DAG ran
+            # 1,000+ single-row writes, which stops the DAG until it is fixed.
             log.info("Placeholder for Snowflake load logic.")
 
             # --- Log Processed Date on Success ---

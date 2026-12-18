@@ -244,11 +244,87 @@ def build_weather_record(weather_dict, target_date, city):
     }
 
 # ---------------------------------------------------------
-# Snowflake MERGE SQL Builder
+# Snowflake batch load (use this one)
+# ---------------------------------------------------------
+# WARNING: load a whole DataFrame in ONE step. Never loop over rows calling
+# cursor.execute("INSERT ...") or cursor.execute(build_merge_sql(...)) per row.
+# Every statement keeps the shared class warehouse running: in FA26 a DAG that
+# merged ~500 stock rows one at a time, every ~10 minutes, cost ~15 credits in
+# one day (the whole class budget is 80 a month). The class Snowflake account
+# now checks every 3 hours and removes the RSA key of a student whose DAG ran
+# 1,000+ single-row writes, which stops the DAG until it is fixed.
+
+def build_batch_merge_sql(table, staging, columns, keys):
+    """Build ONE Snowflake ``MERGE`` that upserts every row of ``staging`` into ``table``.
+
+    Rows match on ``keys``; matched rows get the other columns updated, new
+    rows are inserted.
+
+    Args:
+        table: Destination table name (may be ``DATABASE.SCHEMA.TABLE``).
+        staging: Table holding the new rows, with the same column names.
+        columns: Column names to load (upper case, valid identifiers).
+        keys: The subset of ``columns`` that identifies a row.
+
+    Returns:
+        The SQL text for the merge operation.
+    """
+    on = " AND ".join(f"t.{k} = s.{k}" for k in keys)
+    updates = ", ".join(f"t.{c} = s.{c}" for c in columns if c not in keys)
+    cols = ", ".join(columns)
+    vals = ", ".join(f"s.{c}" for c in columns)
+    sql = f"MERGE INTO {table} t USING {staging} s ON {on}"
+    if updates:
+        sql += f" WHEN MATCHED THEN UPDATE SET {updates}"
+    return sql + f" WHEN NOT MATCHED THEN INSERT ({cols}) VALUES ({vals})"
+
+
+def merge_dataframe(conn, df, table, keys):
+    """Upsert a whole DataFrame into an existing Snowflake table in one MERGE.
+
+    Uploads ``df`` with ``write_pandas`` into a temporary staging table next
+    to ``table``, then runs a single ``MERGE`` on ``keys``, so re-running a
+    DAG never duplicates rows. A handful of statements however many rows
+    ``df`` has.
+
+    DataFrame column names must match the table's column names (case does
+    not matter), and each combination of ``keys`` may appear only once in
+    ``df`` (Snowflake rejects a MERGE with duplicate source rows).
+
+    Args:
+        conn: An open Snowflake connection (``get_snowflake_connection()``).
+        df: pandas DataFrame with the rows to load.
+        table: Existing table, ``TABLE`` or ``DATABASE.SCHEMA.TABLE``.
+        keys: Column names that identify a row, e.g. ``["DATE", "CITY"]``.
+
+    Returns:
+        The number of rows sent to Snowflake.
+
+    Example:
+        merge_dataframe(conn, df, "WEATHER_SMITH_J", keys=["DATE", "CITY"])
+    """
+    from snowflake.connector.pandas_tools import write_pandas
+
+    df = df.rename(columns=str.upper).reset_index(drop=True)
+    keys = [k.upper() for k in keys]
+    *where, name = table.split(".")
+    database, schema = ([None, None] + where)[-2:]
+    staging = f"{name}_STAGING"
+    write_pandas(conn, df, staging, database=database, schema=schema, auto_create_table=True,
+                 overwrite=True, table_type="temporary", quote_identifiers=False, use_logical_type=True)
+    conn.cursor().execute(build_batch_merge_sql(table, ".".join(where + [staging]), list(df.columns), keys))
+    return len(df)
+
+
+# ---------------------------------------------------------
+# Snowflake single-row MERGE (do not call in a loop)
 # ---------------------------------------------------------
 
 def build_merge_sql(rec, table):
     """Build a Snowflake ``MERGE`` statement for one weather record.
+
+    WARNING: one statement per record. Do not call this in a loop over many
+    rows (see the batch-load warning above); use ``merge_dataframe`` instead.
 
     The statement updates an existing row identified by ``DATE`` and
     ``CITY`` or inserts a new row when no match exists. Numeric missing values
