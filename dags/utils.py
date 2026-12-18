@@ -244,11 +244,61 @@ def build_weather_record(weather_dict, target_date, city):
     }
 
 # ---------------------------------------------------------
-# Snowflake MERGE SQL Builder
+# Snowflake batch load (use this one)
+# ---------------------------------------------------------
+# WARNING: load a whole DataFrame in ONE step. Never loop over rows calling
+# cursor.execute("INSERT ...") or cursor.execute(build_merge_sql(...)) per row.
+# Every statement keeps the shared class warehouse running: in FA26 a DAG that
+# merged ~500 stock rows one at a time, every ~10 minutes, cost ~15 credits in
+# one day (the whole class budget is 80 a month). Snowflake now automatically
+# removes the RSA key of any student who runs 1,000+ single-row writes in
+# 2 hours, which stops their DAG until it is fixed.
+
+def build_batch_merge_sql(table, staging, columns, keys):
+    """Return ONE ``MERGE`` that upserts every row of ``staging`` into ``table``.
+
+    Rows match on ``keys``; matched rows get the other columns updated, new
+    rows are inserted. Column names are used as-is (upper-case them first).
+    """
+    on = " AND ".join(f"t.{k} = s.{k}" for k in keys)
+    updates = ", ".join(f"t.{c} = s.{c}" for c in columns if c not in keys)
+    cols = ", ".join(columns)
+    vals = ", ".join(f"s.{c}" for c in columns)
+    sql = f"MERGE INTO {table} t USING {staging} s ON {on}"
+    if updates:
+        sql += f" WHEN MATCHED THEN UPDATE SET {updates}"
+    return sql + f" WHEN NOT MATCHED THEN INSERT ({cols}) VALUES ({vals})"
+
+
+def merge_dataframe(conn, df, table, keys):
+    """Upsert a whole DataFrame into an existing Snowflake table in one MERGE.
+
+    Uploads ``df`` with ``write_pandas`` into a temporary staging table, then
+    runs a single ``MERGE`` on ``keys``, so re-running a DAG never duplicates
+    rows. A few statements in total, however many rows ``df`` has.
+
+    Example:
+        merge_dataframe(conn, df, "WEATHER_SMITH_J", keys=["DATE", "CITY"])
+    """
+    from snowflake.connector.pandas_tools import write_pandas
+
+    df = df.rename(columns=str.upper).reset_index(drop=True)
+    keys = [k.upper() for k in keys]
+    staging = f"{table}_STAGING"
+    write_pandas(conn, df, staging, auto_create_table=True, overwrite=True, table_type="temporary")
+    conn.cursor().execute(build_batch_merge_sql(table, staging, list(df.columns), keys))
+    return len(df)
+
+
+# ---------------------------------------------------------
+# Snowflake single-row MERGE (do not call in a loop)
 # ---------------------------------------------------------
 
 def build_merge_sql(rec, table):
     """Build a Snowflake ``MERGE`` statement for one weather record.
+
+    WARNING: one statement per record. Do not call this in a loop over many
+    rows (see the batch-load warning above); use ``merge_dataframe`` instead.
 
     The statement updates an existing row identified by ``DATE`` and
     ``CITY`` or inserts a new row when no match exists. Numeric missing values

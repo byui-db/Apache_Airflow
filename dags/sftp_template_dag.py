@@ -169,11 +169,13 @@ def sftp_template_pipeline():
         # TODO: Implement the Snowflake loading logic.
         # conn = get_snowflake_connection()
         try:
-            # from snowflake.connector.pandas_tools import write_pandas
-            # success, n_chunks, n_rows, _ = write_pandas(conn, df, SNOWFLAKE_TABLE)
-            # if not success:
-            #     raise Exception("Snowflake write_pandas failed.")
-            # log.info(f"Successfully loaded {n_rows} rows to {SNOWFLAKE_TABLE}.")
+            # TODO: load the WHOLE DataFrame in one step -- never loop over rows.
+            #   from utils import merge_dataframe
+            #   merge_dataframe(conn, df, SNOWFLAKE_TABLE, keys=[...])  # one MERGE, safe to re-run
+            # (or write_pandas(conn, df, SNOWFLAKE_TABLE) if you only append).
+            # WARNING: a row-by-row loop of INSERT/MERGE statements keeps the class warehouse
+            # running and can burn a large part of the class's monthly credits in a day. Students with
+            # 1,000+ single-row writes in 2 hours have their RSA key removed automatically.
 
             # --- Log Processed Date on Success ---
             with open(PROCESSED_LOG_FILE, "a") as f:
